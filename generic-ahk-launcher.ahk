@@ -6,7 +6,10 @@ A_IconTip := "Password AutoFiller AHK`nHotkey = Ctrl+Shift+Z"
 
 CONFIG_FILE := A_ScriptDir "\generic-ahk-launcher.ini"
 USAGE_FILE := A_ScriptDir "\generic-ahk-launcher.data"
+OPTIONS_FILE := A_ScriptDir "\generic-ahk-launcher.options"
 picker := 0
+accountPicker := 0
+fillInProgress := false
 lastTextClick := 0
 SetTitleMatchMode(3)
 OnError(ShowUnexpectedError)
@@ -15,6 +18,7 @@ try {
     hotkeyName := IniRead(CONFIG_FILE, "Launcher", "Hotkey")
     Hotkey(hotkeyName, OpenPicker)
     Hotkey("~LButton Up", RememberTextClick)
+    RegisterPickerHotkeys()
 }
 catch {
     ShowError("Could not register the hotkey in generic-ahk-launcher.ini.")
@@ -35,7 +39,9 @@ RememberTextClick(*) {
 }
 
 OpenPicker(*) {
-    global picker, lastTextClick
+    global picker, lastTextClick, fillInProgress
+    if fillInProgress
+        return
     try {
         if picker {
             picker.Show("NA")
@@ -67,61 +73,193 @@ OpenPicker(*) {
     }
 }
 
-ShowAccountPicker(target, position := "") {
-    global picker
+ShowAccountPicker(target, position := "", accounts := 0, page := 1) {
+    global picker, accountPicker
     VerifyWindow(target)
-    accounts := ListAccounts(target.config.credentialTarget)
+    if !accounts
+        accounts := ListAccounts(target.config.credentialTarget)
+    pageSize := PickerPageSize(target)
+    pageCount := Max(1, Ceil(accounts.Length / pageSize))
+    page := Min(page, pageCount)
+    offset := (page - 1) * pageSize
+    visibleAccounts := []
+    Loop Min(pageSize, accounts.Length - offset)
+        visibleAccounts.Push(accounts[offset + A_Index])
     usage := ReadAccountUsage()
     ; WS_EX_NOACTIVATE preserves focus in the app when the user clicks an account.
     picker := Gui("+AlwaysOnTop -MinimizeBox -MaximizeBox +E0x08000000", "Choose an account for " target.title)
     picker.SetFont("s10", "Segoe UI")
+    accountPicker := {target: target, accounts: visibleAccounts,
+        shortcutCount: visibleAccounts.Length > 1 ? Min(9, visibleAccounts.Length) : 0}
     if !accounts.Length
         picker.AddText("xm", "No saved logins match this app.")
     else {
         picker.AddText("xm w215", "Username")
-        picker.AddText("x+8 yp w145", "Last used")
+        picker.AddText("x+8 yp w145", "Last Used")
     }
-    for account in accounts {
-        picker.AddButton("xm w215 h28", StrReplace(account.username, "&", "&&"))
-            .OnEvent("Click", FillAccount.Bind(target, account))
+    for row, account in visibleAccounts {
+        label := StrReplace(account.username, "&", "&&")
+        if row <= accountPicker.shortcutCount
+            label := "[" row "] " label
+        picker.AddButton("xm w215 h28", label).OnEvent("Click", SelectPickerAccount.Bind(accountPicker, row))
         picker.AddText("x+8 yp w145 h28 +0x200", AccountLastUsed(account, usage))
-        picker.AddButton("x+8 yp w60 h28", "Edit").OnEvent("Click", OpenEditor.Bind(target, account, 0))
+        AddIconButton(picker, "x+8 yp w36 h28", Chr(0xE70F), "Edit login",
+            OpenEditor.Bind(target, account, 0))
     }
-    picker.AddButton("xm w436", "Add login").OnEvent("Click", OpenEditor.Bind(target, 0, 0))
+    if pageCount > 1 {
+        previous := AddIconButton(picker, "xm w36 h28", Chr(0xE76B), "Previous page",
+            ChangePickerPage.Bind(accountPicker, accounts, page - 1))
+        previous.Enabled := page > 1
+        picker.AddText("x+8 yp w120 h28 +0x200 Center", "Page " page " of " pageCount)
+        next := AddIconButton(picker, "x+8 yp w36 h28", Chr(0xE76C), "Next page",
+            ChangePickerPage.Bind(accountPicker, accounts, page + 1))
+        next.Enabled := page < pageCount
+    }
+    hint := accountPicker.shortcutCount ? "Press 1–" accountPicker.shortcutCount " to fill · " : ""
+    picker.AddText("xm", hint "Esc to cancel")
+    picker.AddButton("xm w412", "Add Login").OnEvent("Click", OpenEditor.Bind(target, 0, 0))
     picker.OnEvent("Close", ClosePicker)
     picker.Show("NA " position)
 }
 
+ChangePickerPage(state, accounts, page, *) {
+    global accountPicker
+    if accountPicker != state
+        return
+    position := PickerPosition()
+    ClosePicker()
+    ShowAccountPicker(state.target, position, accounts, page)
+}
+
+PickerPageSize(target) {
+    height := A_ScreenHeight
+    monitor := DllCall("MonitorFromWindow", "Ptr", target.hwnd, "UInt", 2, "Ptr")
+    info := Buffer(40, 0) ; MONITORINFO
+    NumPut("UInt", info.Size, info)
+    if monitor && DllCall("GetMonitorInfoW", "Ptr", monitor, "Ptr", info)
+        height := NumGet(info, 32, "Int") - NumGet(info, 24, "Int")
+    ; Reserve space for the title, heading, page controls, and footer at the GUI's DPI.
+    return Max(1, Floor((height * 96 / A_ScreenDPI - 185) / 38))
+}
+
+RegisterPickerHotkeys() {
+    HotIf(PickerHotkeyApplies)
+    try {
+        Loop 9 {
+            Hotkey("$" A_Index, PickWithShortcut.Bind(A_Index), "I1")
+            Hotkey("$Numpad" A_Index, PickWithShortcut.Bind(A_Index), "I1")
+        }
+        Hotkey("$Esc", ClosePickerShortcut, "I1")
+    } finally HotIf()
+}
+
+PickerHotkeyApplies(hotkeyName) {
+    global accountPicker
+    active := accountPicker
+    if !active
+        return false
+    if RegExMatch(hotkeyName, "[1-9]$", &slot) && Integer(slot[0]) > active.shortcutCount
+        return false
+    ; The active HWND and its PID must still belong to the original app.
+    try return WinActive(active.target.hwnd) && WinGetPID(active.target.hwnd) = active.target.pid
+    catch
+        return false
+}
+
+PickWithShortcut(row, hotkeyName) {
+    global accountPicker
+    active := accountPicker
+    if active && PickerHotkeyApplies(hotkeyName)
+        SelectPickerAccount(active, row)
+}
+
+ClosePickerShortcut(hotkeyName) {
+    if PickerHotkeyApplies(hotkeyName)
+        ClosePicker()
+}
+
+SelectPickerAccount(state, row, *) {
+    global accountPicker, fillInProgress
+    previousCritical := Critical("On")
+    try {
+        if accountPicker != state || fillInProgress
+            return
+        ClosePicker()
+        fillInProgress := true
+    } finally Critical(previousCritical)
+    try FillAccount(state.target, state.accounts[row])
+    finally fillInProgress := false
+}
+
 ShowProfileManager(app, position := "") {
     global picker
-    if !app.HasOwnProp("accounts")
+    if !app.HasOwnProp("accounts") {
         app.accounts := ReadManagedAccounts()
-    picker := Gui("+AlwaysOnTop -MinimizeBox -MaximizeBox", "Manage saved logins")
+        try PruneLoginOptions()
+        catch
+            ShowNotice("Could not clean up the saved Send Enter preferences.")
+    }
+    picker := Gui("+AlwaysOnTop -MinimizeBox -MaximizeBox", "Manage Saved Logins")
     picker.SetFont("s10", "Segoe UI")
 
-    rows := picker.AddListView("xm w730 r12 -Multi", ["Username", "Target name", "Last used"])
-    rows.ModifyCol(1, "170 Sort")
-    rows.ModifyCol(2, 395)
-    rows.ModifyCol(3, "145 NoSort")
-    picker.AddButton("xm w110", "Add login").OnEvent("Click", OpenEditor.Bind(0, 0, app))
-    edit := picker.AddButton("x+8 yp w110", "Edit selected")
-    edit.OnEvent("Click", EditManagedProfile.Bind(app, rows))
-    picker.AddButton("x+8 yp w125", "Add app mapping").OnEvent("Click", AddAppMapping.Bind(app, rows))
-    picker.AddButton("x+8 yp w110", "Edit Config").OnEvent("Click", OpenConfig.Bind(false))
-    picker.AddButton("x+8 yp w95", Chr(0x21BB) " Refresh").OnEvent("Click", RefreshManagedLogins)
+    filter := picker.AddEdit("xm w449 h28")
+    static cue := "Filter by username, executable, or target..."
+    SendMessage(0x1501, 1, StrPtr(cue), filter) ; EM_SETCUEBANNER
+    picker.AddButton("x+8 yp w105 h28", "Add Login").OnEvent("Click", OpenEditor.Bind(0, 0, app))
+    edit := AddIconButton(picker, "x+8 yp w34 h28", Chr(0xE70F), "Edit selected",
+        (*) => EditManagedProfile(app, rows, rows.GetNext()))
+    AddIconButton(picker, "x+6 yp w34 h28", Chr(0xE71B), "Add app mapping", (*) => AddAppMapping(app, rows))
+    AddIconButton(picker, "x+6 yp w34 h28", Chr(0xE713), "Edit config", OpenConfig.Bind(false))
+    AddIconButton(picker, "x+6 yp w34 h28", Chr(0xE72C), "Refresh", RefreshManagedLogins)
+    rows := picker.AddListView("xm w730 r12 -Multi", ["Username", "Executable", "Cred Target", "Last Used"])
+    rows.ModifyCol(1, "145 Sort")
+    rows.ModifyCol(2, 245)
+    rows.ModifyCol(3, 194)
+    rows.ModifyCol(4, "140 NoSort")
+    footer := picker.AddText("xm w730", "")
+    selectedPath := picker.AddText("xm w730 +0x180 +0x4000", "") ; SS_NOTIFY | SS_NOPREFIX | SS_ENDELLIPSIS
+    rows.OnEvent("DoubleClick", EditManagedProfile.Bind(app))
+    rows.OnEvent("ItemSelect", UpdateSelection)
+    filter.OnEvent("Change", Populate)
     picker.OnEvent("Escape", ClosePicker)
     picker.OnEvent("Close", ClosePicker)
-
-    PopulateProfileManager(rows, app.accounts, edit)
+    paths := ReadMappedExecutables()
+    Populate()
     picker.Show(position)
 
+    Populate(*) {
+        usage := ReadAccountUsage()
+        query := Trim(filter.Value)
+        rows.Delete()
+        for _, account in app.accounts {
+            executables := AccountExecutables(account.target, paths)
+            if query != "" && !InStr(account.username, query) && !InStr(executables, query)
+                && !InStr(account.target, query)
+                continue
+            rows.Add("", account.username, executables, account.target, AccountLastUsed(account, usage))
+        }
+        count := rows.GetCount()
+        footer.Text := count (count = 1 ? " saved login" : " saved logins")
+            . " · Double-click a row to edit · Esc to close"
+        UpdateSelection()
+    }
+
+    UpdateSelection(*) {
+        row := rows.GetNext()
+        edit.Enabled := row != 0
+        content := row ? rows.GetText(row, 2) : ""
+        selectedPath.Text := content
+        SetControlTooltip(selectedPath, content)
+    }
+
     RefreshManagedLogins(*) {
-        app.accounts := ReadManagedAccounts()
-        PopulateProfileManager(rows, app.accounts, edit)
+        app.accounts := ReadManagedAccounts(app.accounts)
+        paths := ReadMappedExecutables()
+        Populate()
     }
 }
 
-ReadManagedAccounts() {
+ReadManagedAccounts(previous := 0) {
     accountsByTarget := Map()
     accountsByTarget.CaseSense := "Off"
     for filter in ReadCredentialFilters() {
@@ -131,29 +269,90 @@ ReadManagedAccounts() {
         for account in accounts
             accountsByTarget[account.target] := account
     }
+    ; Retain known launcher logins if their mappings were removed during this session.
+    if previous {
+        for name, account in previous {
+            if accountsByTarget.Has(name)
+                continue
+            try accounts := ListAccounts(name)
+            catch LauncherError {
+                accountsByTarget[name] := account
+                continue
+            }
+            if accounts.Length
+                accountsByTarget[name] := accounts[1]
+        }
+    }
     return accountsByTarget
 }
 
-PopulateProfileManager(rows, accountsByTarget, edit) {
-    usage := ReadAccountUsage()
-    rows.Delete()
-    for _, account in accountsByTarget
-        rows.Add("", account.username, account.target, AccountLastUsed(account, usage))
-    edit.Enabled := accountsByTarget.Count > 0
-}
-
-EditManagedProfile(app, rows, *) {
-    row := rows.GetNext()
-    if !row {
-        ShowError("Select a saved login to edit.")
-        return
+ReadMappedExecutables() {
+    paths := []
+    for section in StrSplit(IniRead(CONFIG_FILE), "`n", "`r") {
+        if section = "Launcher"
+            continue
+        filter := IniRead(CONFIG_FILE, section, "CredentialTarget", "")
+        try ValidateTargetFilter(filter)
+        catch LauncherError
+            continue
+        executable := NormalizeExecutablePath(IniRead(CONFIG_FILE, section, "Executable", ""))
+        if IsAbsoluteExecutable(executable) && !HasExecutableWildcards(executable)
+            paths.Push({filter: filter, path: executable})
     }
-    OpenEditor(0, app.accounts[rows.GetText(row, 2)], app)
+    return paths
 }
 
-AddAppMapping(app, rows, *) {
+AccountExecutables(target, mappings) {
+    matched := ""
+    for mapping in mappings {
+        if MatchesCredentialTarget(target, mapping.filter)
+            matched .= mapping.path "`n"
+    }
+    if matched = ""
+        return "(unmapped)"
+    return StrReplace(Sort(RTrim(matched, "`n"), "U"), "`n", "; ")
+}
+
+EditManagedProfile(app, rows, row) {
+    if row
+        OpenEditor(0, app.accounts[rows.GetText(row, 3)], app)
+}
+
+AddAppMapping(app, rows) {
     row := rows.GetNext()
-    OpenMappingEditor(app, row ? rows.GetText(row, 2) : "")
+    OpenMappingEditor(app, row ? rows.GetText(row, 3) : "")
+}
+
+AddIconButton(gui, options, icon, description, action) {
+    button := gui.AddButton(options, icon)
+    button.SetFont("s11", "Segoe MDL2 Assets")
+    SetControlTooltip(button, description)
+    button.OnEvent("Click", action)
+    return button
+}
+
+SetControlTooltip(control, description) {
+    gui := control.Gui
+    if !gui.HasOwnProp("tooltipHwnd") {
+        gui.tooltipHwnd := DllCall("CreateWindowExW", "UInt", 0x8, "Str", "tooltips_class32",
+            "Ptr", 0, "UInt", 0x80000003, "Int", 0, "Int", 0, "Int", 0, "Int", 0,
+            "Ptr", gui.Hwnd, "Ptr", 0, "Ptr", 0, "Ptr", 0, "Ptr")
+        gui.tooltipText := Map()
+        if gui.tooltipHwnd
+            DllCall("SendMessageW", "Ptr", gui.tooltipHwnd, "UInt", 0x418, "Ptr", 0, "Ptr", 680)
+    }
+    if !gui.tooltipHwnd
+        return
+
+    ; TOOLINFOW. The tooltip window belongs to this GUI and shares its lifetime.
+    info := Buffer(24 + 6 * A_PtrSize, 0)
+    NumPut("UInt", info.Size, "UInt", 0x11, "Ptr", gui.Hwnd, "Ptr", control.Hwnd, info)
+    content := Buffer(StrPut(description, "UTF-16") * 2)
+    StrPut(description, content, "UTF-16")
+    NumPut("Ptr", content.Ptr, info, 24 + 3 * A_PtrSize)
+    message := gui.tooltipText.Has(control.Hwnd) ? 0x439 : 0x432 ; TTM_UPDATETIPTEXTW / TTM_ADDTOOLW
+    DllCall("SendMessageW", "Ptr", gui.tooltipHwnd, "UInt", message, "Ptr", 0, "Ptr", info)
+    gui.tooltipText[control.Hwnd] := content
 }
 
 OpenConfig(loginSaved, *) {
@@ -173,19 +372,30 @@ OpenMappingEditor(app, credentialTarget) {
     global picker
     position := PickerPosition()
     ClosePicker()
-    picker := Gui("+AlwaysOnTop -MinimizeBox -MaximizeBox", "Add app mapping")
+    picker := Gui("+AlwaysOnTop -MinimizeBox -MaximizeBox +OwnDialogs", "Add App Mapping")
     picker.SetFont("s10", "Segoe UI")
-    picker.AddText("xm", "Window title (optional)")
+    picker.AddText("xm w200", "Executable")
+    picker.AddText("x+0 yp w300 Right", "Full path to .exe")
+    exeBox := picker.AddEdit("xm w456 h27", app.executable)
+    AddIconButton(picker, "x+8 yp w36 h27", Chr(0xE838), "Browse for an executable", BrowseExecutable.Bind(exeBox))
+    picker.AddText("xm w175", "Window Title")
+    picker.AddText("x+0 yp w325 Right", "Optional — leave blank for any window")
     titleBox := picker.AddEdit("xm w500", app.title)
-    picker.AddText("xm", "Executable")
-    exeBox := picker.AddEdit("xm w500", app.executable)
-    picker.AddText("xm", "Credential target")
+    picker.AddText("xm w200", "Credential Target")
+    picker.AddText("x+0 yp w300 Right", "Exact target or prefix*")
     targetBox := picker.AddEdit("xm w500", credentialTarget)
-    picker.AddButton("xm w90 Default", "Save").OnEvent("Click", SaveMappingEditor.Bind(app, titleBox, exeBox, targetBox))
-    picker.AddButton("x+8 yp w90", "Cancel").OnEvent("Click", ReturnToPicker.Bind(0, app))
+    picker.AddText("xm", "Saves a new section to generic-ahk-launcher.ini and returns to the list.")
+    picker.AddButton("xm+312 w90", "Cancel").OnEvent("Click", ReturnToPicker.Bind(0, app))
+    picker.AddButton("x+8 yp w90 Default", "Save").OnEvent("Click", SaveMappingEditor.Bind(app, titleBox, exeBox, targetBox))
     picker.OnEvent("Escape", ReturnToPicker.Bind(0, app))
     picker.OnEvent("Close", ReturnToPicker.Bind(0, app))
     picker.Show(position)
+}
+
+BrowseExecutable(exeBox, *) {
+    file := FileSelect(3, NormalizeExecutablePath(exeBox.Value), "Choose an executable", "Executables (*.exe)")
+    if file != ""
+        exeBox.Value := file
 }
 
 SaveMappingEditor(app, titleBox, exeBox, targetBox, *) {
@@ -210,9 +420,9 @@ SaveAppMapping(title, executable, credentialTarget) {
             throw LauncherError("Could not read the shortcut. Enter its target executable path.")
         executable := NormalizeExecutablePath(executable)
     }
-    if InStr(executable, "*") || InStr(SubStr(executable, SubStr(executable, 1, 4) = "\\?\" ? 5 : 1), "?")
+    if HasExecutableWildcards(executable)
         throw LauncherError("Enter one executable path without wildcards.")
-    if !RegExMatch(executable, "i)\.exe\z")
+    if !IsAbsoluteExecutable(executable)
         throw LauncherError("Enter the executable file path ending in .exe.")
     if !(attributes := FileExist(executable)) || InStr(attributes, "D")
         throw LauncherError("The executable could not be found or accessed:`n" executable)
@@ -241,6 +451,14 @@ SaveAppMapping(title, executable, credentialTarget) {
         CONFIG_FILE, section)
 }
 
+IsAbsoluteExecutable(path) {
+    return RegExMatch(path, "i)^(?:[a-z]:\\|\\\\[^\\]+\\[^\\]+\\).*\.exe\z")
+}
+
+HasExecutableWildcards(path) {
+    return InStr(path, "*") || InStr(SubStr(path, SubStr(path, 1, 4) = "\\?\" ? 5 : 1), "?")
+}
+
 NormalizeExecutablePath(path) {
     path := Trim(path, ' `t`r`n"' Chr(0x201C) Chr(0x201D))
     if InStr(path, "%")
@@ -252,16 +470,28 @@ OpenEditor(target, account, app, *) {
     global picker
     position := PickerPosition()
     ClosePicker()
-    picker := Gui("+AlwaysOnTop -MinimizeBox -MaximizeBox", account ? "Edit login" : "Add login")
+    picker := Gui("+AlwaysOnTop -MinimizeBox -MaximizeBox", account ? "Edit Login" : "Add Login")
     picker.SetFont("s10", "Segoe UI")
     filter := target ? target.config.credentialTarget : ""
     defaultTarget := SubStr(filter, -1) = "*" ? SubStr(filter, 1, -1) : filter
-    picker.AddText("xm", "Target name")
-    targetName := picker.AddEdit("xm w330", account ? account.target : defaultTarget)
+    picker.AddText("xm w170", "Credential Target")
+    picker.AddText("x+0 yp w210 Right", "Exact name (no * wildcard)")
+    targetName := picker.AddEdit("xm w380", account ? account.target : defaultTarget)
     picker.AddText("xm", "Username")
-    username := picker.AddEdit("xm w330", account ? account.username : "")
-    picker.AddText("xm", account ? "Password (leave blank to keep the current password)" : "Password")
-    password := picker.AddEdit("xm w330 Password")
+    username := picker.AddEdit("xm w380", account ? account.username : "")
+    picker.AddText("xm w150", "Password")
+    if account
+        picker.AddText("x+0 yp w230 Right", "Leave blank to keep current")
+    password := picker.AddEdit("xm w336 h27 Password")
+    AddIconButton(picker, "x+8 yp w36 h27", Chr(0xE7B3), "Show password", TogglePassword.Bind(password))
+    try sendEnter := !account || !ReadLoginOptions().Has(account.target)
+    catch {
+        ClosePicker()
+        ShowError("Could not read the saved Send Enter preferences.")
+        ReturnToPicker(target, app)
+        return
+    }
+    enterOption := picker.AddCheckBox("xm Checked" Integer(sendEnter), "Send Enter after password")
     mappingOption := 0
     if !target && !account && app.executable != "" {
         label := app.title
@@ -269,15 +499,23 @@ OpenEditor(target, account, app, *) {
             SplitPath(app.executable, &label)
         mappingOption := picker.AddCheckBox("xm", "Also add an app mapping for " label)
     }
-    picker.AddButton("xm w90 Default", "Save")
-        .OnEvent("Click", SaveEditor.Bind(target, account, app, targetName, username, password, mappingOption))
-    picker.AddButton("x+8 yp w90", "Cancel").OnEvent("Click", ReturnToPicker.Bind(target, app))
+    picker.AddButton("xm+192 w90", "Cancel").OnEvent("Click", ReturnToPicker.Bind(target, app))
+    picker.AddButton("x+8 yp w90 Default", "Save")
+        .OnEvent("Click", SaveEditor.Bind(target, account, app, targetName, username, password, enterOption, mappingOption))
     picker.OnEvent("Escape", ReturnToPicker.Bind(target, app))
     picker.OnEvent("Close", ReturnToPicker.Bind(target, app))
     picker.Show(position)
 }
 
-SaveEditor(target, account, app, targetBox, usernameBox, passwordBox, mappingOption, *) {
+TogglePassword(password, button, *) {
+    masked := SendMessage(0xD2, 0, 0, password) != 0 ; EM_GETPASSWORDCHAR
+    SendMessage(0xCC, masked ? 0 : 0x25CF, 0, password) ; EM_SETPASSWORDCHAR
+    DllCall("InvalidateRect", "Ptr", password.Hwnd, "Ptr", 0, "Int", true)
+    button.Text := Chr(masked ? 0xED1A : 0xE7B3)
+    SetControlTooltip(button, masked ? "Hide password" : "Show password")
+}
+
+SaveEditor(target, account, app, targetBox, usernameBox, passwordBox, enterOption, mappingOption, *) {
     global picker
     picker.Opt("+OwnDialogs")
     name := Trim(targetBox.Value)
@@ -287,11 +525,15 @@ SaveEditor(target, account, app, targetBox, usernameBox, passwordBox, mappingOpt
         ShowError("Enter a target name, username, and password.")
         return
     }
+    if InStr(name, "`r") || InStr(name, "`n") {
+        ShowError("The credential target must fit on one line.")
+        return
+    }
     if InStr(name, "*") {
         ShowError("Enter a literal target name. The * wildcard is only for the app mapping.")
         return
     }
-    try SaveAccount(account, name, username, password)
+    try cleanedOldOption := SaveLoginWithOptions(account, name, username, password, enterOption.Value)
     catch LauncherError as err {
         ShowError(err.Message)
         return
@@ -299,6 +541,8 @@ SaveEditor(target, account, app, targetBox, usernameBox, passwordBox, mappingOpt
         ShowError("Could not save the login in Windows Credential Manager.")
         return
     }
+    if !cleanedOldOption
+        ShowError("Login saved, but the previous target’s Send Enter preference could not be removed.")
     if account && account.target !== name {
         try UpdateAccountUsage(name, account.target)
         catch
@@ -409,19 +653,21 @@ PickerPosition() {
 }
 
 ClosePicker(*) {
-    global picker
-    if picker {
-        picker.Destroy()
-        picker := 0
-    }
+    global picker, accountPicker
+    accountPicker := 0
+    gui := picker
+    picker := 0
+    if gui
+        gui.Destroy()
 }
 
 FillAccount(target, account, *) {
     stage := "Reading the selected credential from Windows Credential Manager"
     try {
-        ClosePicker()
         VerifyWindow(target, true)
         credential := ReadAccount(account)
+        stage := "Reading the Send Enter preference"
+        sendEnter := !ReadLoginOptions().Has(account.target)
 
         stage := "Filling the username"
         VerifyWindow(target, true)
@@ -436,6 +682,11 @@ FillAccount(target, account, *) {
         stage := "Filling the password"
         VerifyWindow(target, true)
         SendText(credential)
+        if sendEnter {
+            stage := "Submitting the login"
+            VerifyWindow(target, true)
+            SendInput("{Enter}")
+        }
         try UpdateAccountUsage(account.target)
         catch
             ShowNotice("Could not save the last-used time.")
@@ -548,19 +799,122 @@ WriteAccountUsage(usage) {
     content := ""
     for target, stamp in usage
         content .= target "=" FormatTime(stamp, "yyyy-MM-dd HH:mm:ss") "`r`n"
-    temporary := USAGE_FILE ".tmp"
+    WriteLauncherFile(USAGE_FILE, content)
+}
+
+WriteLauncherFile(path, content) {
+    temporary := path ".tmp"
     try {
         file := FileOpen(temporary, "w", "UTF-8-RAW")
         try {
             if file.Write(content) != StrPut(content, "UTF-8") - 1
-                throw LauncherError("Could not write all last-used times.")
+                throw LauncherError("Could not write all launcher data.")
         } finally file.Close()
-        if !DllCall("MoveFileExW", "Str", temporary, "Str", USAGE_FILE, "UInt", 0x9)
-            throw LauncherError("Could not replace the last-used file. Windows error " A_LastError ".")
+        if !DllCall("MoveFileExW", "Str", temporary, "Str", path, "UInt", 0x9)
+            throw LauncherError("Could not replace the launcher data file. Windows error " A_LastError ".")
     } finally {
         if FileExist(temporary)
             try FileDelete(temporary)
     }
+}
+
+ReadLoginOptions() {
+    options := Map()
+    options.CaseSense := "Off"
+    try content := FileRead(OPTIONS_FILE, "UTF-8")
+    catch OSError as err {
+        if err.Number = 2 ; ERROR_FILE_NOT_FOUND
+            return options
+        throw err
+    }
+    for line in StrSplit(content, "`n", "`r") {
+        if RegExMatch(line, "^(.+)=0\z", &entry)
+            options[entry[1]] := true
+    }
+    return options
+}
+
+WriteLoginOptions(options) {
+    content := ""
+    for target in options
+        content .= target "=0`r`n"
+    WriteLauncherFile(OPTIONS_FILE, content)
+}
+
+WriteCredentialWithOptions(credential, name, oldTarget, sendEnter) {
+    original := ReadLoginOptions()
+    updated := original.Clone()
+    changed := SetLoginOption(updated, name, sendEnter)
+    if changed {
+        try WriteLoginOptions(updated)
+        catch
+            throw LauncherError("Could not save the Send Enter preference. The login was not changed.")
+    }
+    if !DllCall("Advapi32\CredWriteW", "Ptr", credential, "UInt", 0, "Int") {
+        errorCode := A_LastError
+        if changed {
+            try WriteLoginOptions(original)
+            catch
+                throw LauncherError("The login could not be saved, and the previous Send Enter preference could not be restored.")
+        }
+        throw LauncherError("Windows Credential Manager could not save the login. Windows error " errorCode ".")
+    }
+
+    ; A failed delete leaves both credentials and both preferences intact.
+    if oldTarget != "" {
+        if !DllCall("Advapi32\CredDeleteW", "Str", oldTarget, "UInt", 1, "UInt", 0, "Int")
+            throw LauncherError("The new login was saved, but Windows could not remove the old target. Both entries still exist.")
+        if updated.Has(oldTarget) {
+            updated.Delete(oldTarget)
+            try WriteLoginOptions(updated)
+            catch
+                return false
+        }
+    }
+    return true
+}
+
+SetLoginOption(options, name, sendEnter) {
+    if sendEnter {
+        if !options.Has(name)
+            return false
+        options.Delete(name)
+        return true
+    }
+    if options.Has(name) {
+        for savedName in options {
+            if savedName = name {
+                if savedName == name
+                    return false
+                options.Delete(savedName)
+                break
+            }
+        }
+    }
+    options[name] := true
+    return true
+}
+
+PruneLoginOptions() {
+    previousCritical := Critical("On")
+    try {
+        options := ReadLoginOptions()
+        orphans := []
+        for target in options {
+            try item := LookupCredential(target)
+            catch LauncherError
+                continue
+            if item
+                DllCall("Advapi32\CredFree", "Ptr", item)
+            else
+                orphans.Push(target)
+        }
+        if !orphans.Length
+            return
+        for target in orphans
+            options.Delete(target)
+        WriteLoginOptions(options)
+    } finally Critical(previousCritical)
 }
 
 VerifyWindow(target, requireActive := false) {
@@ -668,7 +1022,8 @@ ReadAccount(account) {
     } finally DllCall("Advapi32\CredFree", "Ptr", item)
 }
 
-SaveAccount(account, name, username, password) {
+SaveLoginWithOptions(account, name, username, password, sendEnter) {
+    previousCritical := Critical("On")
     original := 0
     renamed := account && account.target != name
     try {
@@ -699,15 +1054,12 @@ SaveAccount(account, name, username, password) {
             NumPut("UInt", StrLen(password) * 2, credential, 16 + A_PtrSize * 2)
             NumPut("Ptr", StrPtr(password), credential, 16 + A_PtrSize * 3)
         }
-        if !DllCall("Advapi32\CredWriteW", "Ptr", credential, "UInt", 0, "Int")
-            throw LauncherError("Windows Credential Manager could not save the login. Windows error " A_LastError ".")
-
-        ; Windows has no supported rename operation. Keep the old entry if the new write fails.
-        if renamed && !DllCall("Advapi32\CredDeleteW", "Str", account.target, "UInt", 1, "UInt", 0, "Int")
-            throw LauncherError("The new login was saved, but Windows could not remove the old target. Both entries still exist.")
+        ; Windows has no supported rename operation. Write the new entry before deleting the old one.
+        return WriteCredentialWithOptions(credential, name, renamed ? account.target : "", sendEnter)
     } finally {
         if original
             DllCall("Advapi32\CredFree", "Ptr", original)
+        Critical(previousCritical)
     }
 }
 
