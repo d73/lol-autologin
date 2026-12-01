@@ -217,7 +217,7 @@ ShowProfileManager(app, position := "") {
     rows.ModifyCol(3, 194)
     rows.ModifyCol(4, "140 NoSort")
     footer := picker.AddText("xm w730", "")
-    selectedPath := picker.AddText("xm w730 +0x180 +0x4000", "") ; SS_NOTIFY | SS_NOPREFIX | SS_ENDELLIPSIS
+    selectedExecutable := picker.AddText("xm w730 +0x180 +0x4000", "") ; SS_NOTIFY | SS_NOPREFIX | SS_ENDELLIPSIS
     rows.OnEvent("DoubleClick", EditManagedProfile.Bind(app))
     rows.OnEvent("ItemSelect", UpdateSelection)
     filter.OnEvent("Change", Populate)
@@ -232,9 +232,10 @@ ShowProfileManager(app, position := "") {
         query := Trim(filter.Value)
         rows.Delete()
         for _, account in app.accounts {
-            executables := AccountExecutables(account.target, paths)
+            mappedPaths := AccountExecutablePaths(account.target, paths)
+            executables := ExecutableNames(mappedPaths)
             if query != "" && !InStr(account.username, query) && !InStr(executables, query)
-                && !InStr(account.target, query)
+                && !InStr(account.target, query) && !InStr(StrReplace(mappedPaths, "`n", "; "), query)
                 continue
             rows.Add("", account.username, executables, account.target, AccountLastUsed(account, usage))
         }
@@ -248,8 +249,8 @@ ShowProfileManager(app, position := "") {
         row := rows.GetNext()
         edit.Enabled := row != 0
         content := row ? rows.GetText(row, 2) : ""
-        selectedPath.Text := content
-        SetControlTooltip(selectedPath, content)
+        selectedExecutable.Text := content
+        SetControlTooltip(selectedExecutable, content)
     }
 
     RefreshManagedLogins(*) {
@@ -302,15 +303,40 @@ ReadMappedExecutables() {
     return paths
 }
 
-AccountExecutables(target, mappings) {
+AccountExecutablePaths(target, mappings) {
     matched := ""
     for mapping in mappings {
         if MatchesCredentialTarget(target, mapping.filter)
             matched .= mapping.path "`n"
     }
-    if matched = ""
+    return Sort(RTrim(matched, "`n"), "U")
+}
+
+ExecutableNames(paths) {
+    if paths = ""
         return "(unmapped)"
-    return StrReplace(Sort(RTrim(matched, "`n"), "U"), "`n", "; ")
+    names := Map()
+    names.CaseSense := "Off"
+    display := ""
+    for path in StrSplit(paths, "`n") {
+        SplitPath(path, &filename)
+        if names.Has(filename)
+            continue
+        names[filename] := true
+        display .= (display = "" ? "" : "; ") filename
+    }
+    return display
+}
+
+AddExecutablePathsField(gui, label, paths, width) {
+    gui.AddText("xm", label)
+    if paths = ""
+        paths := "(unmapped)"
+    pathCount := StrSplit(paths, "`n").Length
+    options := "xm w" width " r" Min(pathCount, 3) " ReadOnly"
+    if pathCount > 1
+        options .= " Multi VScroll HScroll"
+    gui.AddEdit(options, paths)
 }
 
 EditManagedProfile(app, rows, row) {
@@ -320,7 +346,9 @@ EditManagedProfile(app, rows, row) {
 
 AddAppMapping(app, rows) {
     row := rows.GetNext()
-    OpenMappingEditor(app, row ? rows.GetText(row, 3) : "")
+    target := row ? rows.GetText(row, 3) : ""
+    paths := row ? AccountExecutablePaths(target, ReadMappedExecutables()) : ""
+    OpenMappingEditor(app, target, paths)
 }
 
 AddIconButton(gui, options, icon, description, action) {
@@ -368,7 +396,7 @@ OpenConfig(loginSaved, *) {
     return true
 }
 
-OpenMappingEditor(app, credentialTarget) {
+OpenMappingEditor(app, credentialTarget, existingPaths := "") {
     global picker
     position := PickerPosition()
     ClosePicker()
@@ -384,6 +412,8 @@ OpenMappingEditor(app, credentialTarget) {
     picker.AddText("xm w200", "Credential Target")
     picker.AddText("x+0 yp w300 Right", "Exact target or prefix*")
     targetBox := picker.AddEdit("xm w500", credentialTarget)
+    if existingPaths != ""
+        AddExecutablePathsField(picker, "Existing Mappings", existingPaths, 500)
     picker.AddText("xm", "Saves a new section to generic-ahk-launcher.ini and returns to the list.")
     picker.AddButton("xm+312 w90", "Cancel").OnEvent("Click", ReturnToPicker.Bind(0, app))
     picker.AddButton("x+8 yp w90 Default", "Save").OnEvent("Click", SaveMappingEditor.Bind(app, titleBox, exeBox, targetBox))
@@ -477,6 +507,8 @@ OpenEditor(target, account, app, *) {
     picker.AddText("xm w170", "Credential Target")
     picker.AddText("x+0 yp w210 Right", "Exact name (no * wildcard)")
     targetName := picker.AddEdit("xm w380", account ? account.target : defaultTarget)
+    if account
+        AddExecutablePathsField(picker, "Mapped Executables", AccountExecutablePaths(account.target, ReadMappedExecutables()), 380)
     picker.AddText("xm", "Username")
     username := picker.AddEdit("xm w380", account ? account.username : "")
     picker.AddText("xm w150", "Password")
