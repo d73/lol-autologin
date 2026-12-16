@@ -49,7 +49,7 @@ OnError(ShowUnexpectedError)
 
 Hotkey("~LButton Up", RememberTextClick)
 RegisterPickerHotkeys()
-RegisterConfiguredLauncherHotkey()cd
+RegisterConfiguredLauncherHotkey()
 
 
 
