@@ -14,7 +14,7 @@ Persistent()
 try SetWorkingDir	"C:\Temp"
 SetNumLockState		"On"
 SetScrollLockState	"Off"
-SetCapsLockState		"Off"
+SetCapsLockState	"Off"
 
 
 
@@ -22,12 +22,12 @@ SetCapsLockState		"Off"
 ; Path definitions
 ; ========================================================================================
 
-nirCmd		:= "C:\Apps\Misc\nirCmd.exe"
-psShutdown	:= "C:\Apps\PSTools\psShutdown.exe"
-screenSaver	:= "C:\windows\system32\mystify.scr"
+nirCmd			:= "C:\Apps\Misc\nirCmd.exe"
+psShutdown		:= "C:\Apps\PSTools\psShutdown.exe"
+screenSaver		:= "C:\windows\system32\mystify.scr"
 
-CONFIG_FILE	:= A_ScriptDir "\generic-ahk-launcher.ini"
-USAGE_FILE	:= A_ScriptDir "\generic-ahk-launcher.data"
+CONFIG_FILE		:= A_ScriptDir "\generic-ahk-launcher.ini"
+USAGE_FILE		:= A_ScriptDir "\generic-ahk-launcher.data"
 OPTIONS_FILE	:= A_ScriptDir "\generic-ahk-launcher.options"
 
 
@@ -36,9 +36,9 @@ OPTIONS_FILE	:= A_ScriptDir "\generic-ahk-launcher.options"
 ; Username+Password Autofill Launcher setup
 ; ========================================================================================
 
-if FileExist(A_ScriptDir "\launcher.ico")
-	TraySetIcon(A_ScriptDir "\launcher.ico")
-A_IconTip := "Password AutoFiller AHK" Chr(10) "Hotkey = Ctrl+Shift+Z"
+if FileExist(A_ScriptDir "\lightning_bolt.ico")
+	TraySetIcon(A_ScriptDir "\lightning_bolt.ico")
+A_IconTip := "AHK Automation" Chr(10) "Hotkey = Ctrl+Shift+Z"
 
 picker			:= 0
 accountPicker	:= 0
@@ -49,7 +49,7 @@ OnError(ShowUnexpectedError)
 
 Hotkey("~LButton Up", RememberTextClick)
 RegisterPickerHotkeys()
-RegisterConfiguredLauncherHotkey()
+RegisterConfiguredLauncherHotkey()cd
 
 
 
